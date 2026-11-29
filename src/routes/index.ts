@@ -129,10 +129,15 @@ export function registerMessageRoutes(app: Hono) {
         }
       }
       if (!attachment) {
+        debug('No metadata for attachment %s', attachmentId)
         return context.json({ error: 'not_found' }, 404)
       }
-      if (filterIllegalCharsForFile(attachment.filename) !== paramFilename) {
-        // attachment does not exist or filename does not match
+
+      const storedFilename = filterIllegalCharsForFile(attachment.filename)
+      const prefixedFilename = `${attachment.message_id}-${attachmentId}-${paramFilename}`
+      const matchesLegacyFilename = filename !== undefined && storedFilename === prefixedFilename
+      if (storedFilename !== paramFilename && !matchesLegacyFilename) {
+        debug('Filename mismatch for attachment %s', attachmentId)
         return context.json({ error: 'not_found' }, 404)
       }
 
@@ -182,7 +187,7 @@ export function registerMessageRoutes(app: Hono) {
         // cached
         return await writeBody(cached)
       }
-      // not cached
+      debug('Cache miss for attachment %s', attachmentId)
       const data = /^https?:\/\//i.test(attachment.url)
         ? await fetch(attachment.url).then(async response => response.ok ? Buffer.from(await response.arrayBuffer()) : null)
         : await fetchAttachmentData(attachmentId)
@@ -191,7 +196,7 @@ export function registerMessageRoutes(app: Hono) {
         await putAttachmentData(attachment.attachment_id, data).then(() => debug(`Cached attachment data for ${attachment!.attachment_id}`))
         return await writeBody(data)
       } else {
-        // attachment disappeared for some reason
+        debug('No data available for attachment %s', attachmentId)
         return context.json({ error: 'not_found' }, 404)
       }
     } catch (e) {
