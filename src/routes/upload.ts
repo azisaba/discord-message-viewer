@@ -1,50 +1,68 @@
-import fs from 'fs/promises'
-import express from 'express'
-import multer from 'multer'
-import { UPLOAD_TEMP_DIRECTORY } from '../data'
+import type { Hono, MiddlewareHandler } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { query } from '../sql'
 import { generateHexToken } from '../util'
 
-const upload = multer({ dest: UPLOAD_TEMP_DIRECTORY })
+export function registerUploadRoutes(app: Hono) {
+  const uploadSecret = process.env.UPLOAD_SECRET
+  const uploadForceSecure = process.env.UPLOAD_FORCE_SECURE_URL === 'true'
+  const uploadMaxBytes = Number(process.env.UPLOAD_MAX_BYTES ?? 64 * 1024 * 1024)
+  if (!Number.isSafeInteger(uploadMaxBytes) || uploadMaxBytes <= 0) {
+    throw new Error('UPLOAD_MAX_BYTES must be a positive integer')
+  }
 
-export const router = express.Router()
+  const authorize: MiddlewareHandler = async (context, next) => {
+    if (!uploadSecret || uploadSecret.length < 50 || uploadSecret !== context.req.header('Authorization')) {
+      return context.json({ error: 'unauthorized' }, 401)
+    }
+    await next()
+  }
 
-const uploadSecret = process.env.UPLOAD_SECRET
-const disableUpload = !uploadSecret || uploadSecret.length < 50
-const uploadForceSecure = process.env.UPLOAD_FORCE_SECURE_URL === 'true'
+  const limitBody = bodyLimit({
+    maxSize: Math.min(Number.MAX_SAFE_INTEGER, uploadMaxBytes + 64 * 1024),
+    onError: context => context.json({ error: 'file_too_large' }, 413),
+  })
 
-router.post('/attachments/upload', upload.single('file'), async (req, res) => {
-  if (disableUpload || uploadSecret !== req.headers.authorization) {
-    // possible reasons:
-    // - upload secret is not set or is set to < 50 characters
-    // - invalid authorization header
-    return res.status(401).send({ error: 'unauthorized' })
-  }
-  const host = req.headers['host']
-  if (!host || host.length === 0) {
-    return res.status(400).send({ error: 'Host header is required' })
-  }
-  if (!req.file) {
-    return res.status(400).send({ error: 'invalid_request' })
-  }
-  try {
-    const protocol = uploadForceSecure ? 'https' : req.protocol
-    const attachmentId = `u${await generateHexToken(35)}`
-    const buf = await fs.readFile(req.file.path)
-    await query('INSERT INTO `attachments` (`attachment_id`, `url`, `data`) VALUES (?, ?, ?)', attachmentId, req.file.originalname, buf)
-    res.send({
-      message: 'ok',
-      data: {
-        attachment_id: attachmentId,
-        filename: req.file.originalname,
-        url: `${protocol}://${host}/attachments/${attachmentId}/${req.file.originalname}`,
-      },
-    })
-  } catch (e) {
-    console.error(e.stack || e)
-    res.status(500).send({ error: 'unknown' })
-  } finally {
-    // we don't care about result
-    fs.unlink(req.file.path).catch(() => {})
-  }
-})
+  app.post('/attachments/upload', authorize, limitBody, async context => {
+    const host = context.req.header('Host')
+    if (!host) {
+      return context.json({ error: 'Host header is required' }, 400)
+    }
+    if (!/^multipart\/form-data\s*;/i.test(context.req.header('Content-Type') ?? '')) {
+      return context.json({ error: 'invalid_request' }, 400)
+    }
+
+    let form: FormData
+    try {
+      form = await context.req.formData()
+    } catch {
+      return context.json({ error: 'invalid_request' }, 400)
+    }
+
+    const files = [...form.entries()].filter(entry => entry[1] instanceof File)
+    const file = form.get('file')
+    if (files.length !== 1 || !(file instanceof File) || !file.name) {
+      return context.json({ error: 'invalid_request' }, 400)
+    }
+    if (file.size > uploadMaxBytes) {
+      return context.json({ error: 'file_too_large' }, 413)
+    }
+
+    try {
+      const protocol = uploadForceSecure ? 'https:' : new URL(context.req.url).protocol
+      const attachmentId = `u${await generateHexToken(35)}`
+      await query('INSERT INTO \`attachments\` (\`attachment_id\`, \`url\`, \`data\`) VALUES (?, ?, ?)', attachmentId, file.name, Buffer.from(await file.arrayBuffer()))
+      return context.json({
+        message: 'ok',
+        data: {
+          attachment_id: attachmentId,
+          filename: file.name,
+          url: `${protocol}//${host}/attachments/${attachmentId}/${encodeURIComponent(file.name)}`,
+        },
+      })
+    } catch (error) {
+      console.error(error)
+      return context.json({ error: 'unknown' }, 500)
+    }
+  })
+}

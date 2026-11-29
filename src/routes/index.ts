@@ -1,8 +1,9 @@
-import { InputType, gunzip as gunzipCb } from 'node:zlib'
-import express from 'express'
-import { query, queryAttachment, queryAttachmentsByMessageIds } from '../sql'
+import { promisify } from 'node:util'
+import { gunzip as gunzipCallback } from 'node:zlib'
+import type { Hono } from 'hono'
+import { ChannelList, MessagePage, type ChannelTable } from '../views/pages'
+import { fetchAttachmentData, query, queryAttachment, queryAttachmentsByMessageIds } from '../sql'
 import { processMessage, processAttachments, getContentTypeFromExtension } from '../util'
-import decompress from 'decompress'
 import {
   filterIllegalCharsForFile,
   getAttachmentData,
@@ -13,29 +14,14 @@ import {
 
 const debug = require('debug')('discord-message-viewer:routes')
 
-const gunzip = (input: InputType): Promise<Buffer> => new Promise((resolve, reject) => {
-  gunzipCb(input, (err, result) => {
-    if (err) {
-      return reject(err)
-    }
-    resolve(result)
-  })
-})
+const gunzip = promisify(gunzipCallback)
+const { decode: unBzip2 } = require('seek-bzip') as { decode(input: Buffer): Buffer }
 
-const unBzip2 = async (input: Buffer): Promise<Buffer> => {
-  const files = await decompress(input, { plugins: [require('decompress-bzip2')()] })
-  if (files.length === 0) {
-    throw new Error('No files in bzip2 archive')
-  }
-  return files[0].data
-}
-
-export const router = express.Router()
 export const MESSAGES_PER_PAGE = 250
 
 const getChannels = async (tableNames: Array<string>) => {
   const promises = []
-  const tables = new Array<{ name: string, channels: Array<{ id: string, name: string }> }>()
+  const tables = new Array<ChannelTable>()
   for (const table of tableNames) {
     const promise = query('SELECT DISTINCT `channel_name`, `channel_id` FROM `' + table + '`').catch(() => ({results:[]})).then(data => {
       const channels: { [channelId: string]: string } = {}
@@ -50,70 +36,66 @@ const getChannels = async (tableNames: Array<string>) => {
   return tables
 }
 
-router.get('/messages/list', async (req: express.Request, res: express.Response) => {
-  query('SELECT table_name FROM information_schema.tables WHERE table_schema = ?', String(process.env.DB_NAME)).then(async data => {
-    const tables = await getChannels(data.results.map((e: { table_name: string }) => e.table_name))
-    tables.sort((a, b) => a.name.localeCompare(b.name))
-    res.render('list', { tables });
-  }).catch(e => {
-    console.error(e.stack || e)
-    res.status(500).send({ error: 'something_went_wrong' })
+export function registerMessageRoutes(app: Hono) {
+  app.get('/messages/list', async context => {
+    return query('SELECT table_name AS table_name FROM information_schema.tables WHERE table_schema = ?', String(process.env.DB_NAME)).then(async data => {
+      const tables = await getChannels(data.results.map((e: { table_name: string }) => e.table_name))
+      tables.sort((a, b) => a.name.localeCompare(b.name))
+      return context.html(ChannelList({ tables }))
+    }).catch(e => {
+      console.error(e)
+      return context.json({ error: 'something_went_wrong' }, 500)
+    })
   })
-})
 
-router.get('/messages/:table/:channel_id', async (req: express.Request, res: express.Response) => {
-  if (!/^[a-zA-Z\d_\-]+$/.test(String(req.params.table))) {
-    return res.status(400).send({ error: "invalid table name" })
-  }
-  if (!/^\d+$/.test(String(req.params.channel_id))) {
-    return res.status(400).send({ error: "invalid channel id" })
-  }
-  let page = parseInt(String((req.query || {})['page'] || 0))
-  if (page < 0) page = 0
-  const maxEntries = await query(`SELECT COUNT(*) FROM \`${String(req.params.table)}\` WHERE channel_id = ?`, String(req.params.channel_id))
-      .then(data => data.results[0]['COUNT(*)'])
-      .catch(e => {
-        console.error(e.stack || e)
-        res.status(404).send({ error: 'not_found' })
-        return -1
-      })
-  if (maxEntries === -1) return
-  if (maxEntries === 0) {
-    return res.status(404).send({ error: 'not_found' })
-  }
-  const maxPage = Math.floor(maxEntries / MESSAGES_PER_PAGE)
-  query(`SELECT * FROM \`${String(req.params.table)}\` WHERE channel_id = ? ORDER BY created_timestamp ASC LIMIT ?, ?`, String(req.params.channel_id), page * MESSAGES_PER_PAGE, MESSAGES_PER_PAGE).then(async data => {
-    const messages = data.results as Array<Message>
-    if (messages.length === 0) {
-      return res.status(404).send({ error: 'not_found' })
+  app.get('/messages/:table/:channel_id', async context => {
+    const { table, channel_id: channelId } = context.req.param()
+    if (!/^[a-zA-Z\d_-]+$/.test(table)) {
+      return context.json({ error: "invalid table name" }, 400)
     }
-    const channelId = messages[0].channel_id
-    const messagesToFetchAttachments = new Array<string>()
-    const cachedMessageAttachments = await loadMessageJson(channelId)
-    for (const msg of messages) {
-      msg.attachments = []
-      const attachmentIds = cachedMessageAttachments[msg.message_id]
-      if (attachmentIds === null || typeof attachmentIds === 'undefined') {
-        messagesToFetchAttachments.push(msg.message_id)
-        continue
+    if (!/^\d+$/.test(channelId)) {
+      return context.json({ error: "invalid channel id" }, 400)
+    }
+    const page = Math.max(0, parseInt(context.req.query('page') ?? '0', 10) || 0)
+    const maxEntries = await query(`SELECT COUNT(*) FROM \`${table}\` WHERE channel_id = ?`, channelId)
+        .then(data => data.results[0]['COUNT(*)'])
+        .catch(e => {
+          console.error(e)
+          return -1
+        })
+    if (maxEntries <= 0) {
+      return context.json({ error: 'not_found' }, 404)
+    }
+    const maxPage = Math.ceil(maxEntries / MESSAGES_PER_PAGE) - 1
+    return query(`SELECT * FROM \`${table}\` WHERE channel_id = ? ORDER BY created_timestamp ASC LIMIT ?, ?`, channelId, page * MESSAGES_PER_PAGE, MESSAGES_PER_PAGE).then(async data => {
+      const messages = data.results as Array<Message>
+      if (messages.length === 0) {
+        return context.json({ error: 'not_found' }, 404)
       }
-      if (attachmentIds.length === 0) {
-        continue
-      }
-      for (const attachmentId of attachmentIds) {
-        const attachment = await getAttachmentMetadata(attachmentId)
-        if (attachment) {
-          msg.attachments.push(attachment)
+      const messagesToFetchAttachments = new Array<string>()
+      const cachedMessageAttachments = await loadMessageJson(channelId)
+      for (const msg of messages) {
+        msg.attachments = []
+        const attachmentIds = cachedMessageAttachments[msg.message_id]
+        if (attachmentIds === null || typeof attachmentIds === 'undefined') {
+          messagesToFetchAttachments.push(msg.message_id)
+          continue
+        }
+        if (attachmentIds.length === 0) {
+          continue
+        }
+        for (const attachmentId of attachmentIds) {
+          const attachment = await getAttachmentMetadata(attachmentId)
+          if (attachment) {
+            msg.attachments.push(attachment)
+          }
         }
       }
-    }
-    if (messagesToFetchAttachments.length > 0) {
-      const attachments = await queryAttachmentsByMessageIds(messagesToFetchAttachments)
-      // ^ does not include attachment data, only metadata is present
-      for (const e of messages) {
-        if (attachments.length === 0) {
-          await putMessageId(channelId, e.message_id, [])
-        } else {
+      if (messagesToFetchAttachments.length > 0) {
+        const attachments = await queryAttachmentsByMessageIds(messagesToFetchAttachments)
+        // ^ does not include attachment data, only metadata is present
+        for (const e of messages) {
+          if (!messagesToFetchAttachments.includes(e.message_id)) continue
           e.attachments = attachments.filter((attachment) => attachment.message_id === e.message_id)
           for (const attachment of e.attachments) {
             const cached = await getAttachmentMetadata(attachment.attachment_id)
@@ -124,93 +106,97 @@ router.get('/messages/:table/:channel_id', async (req: express.Request, res: exp
           await putMessageId(channelId, e.message_id, e.attachments.map((attachment) => attachment.attachment_id))
         }
       }
-    }
-    messages.forEach((e) => e.content = processMessage(e.content, messages))
-    messages.forEach((e) => e.content += processAttachments(e.attachments!))
-    messages.forEach((e) => e.content = e.content.replace(/^\n?(.*)\n?$/, "$1"))
-    res.render('index', { data: messages, page, maxPage });
-  }).catch(e => {
-    console.error(e.stack || e)
-    res.status(404).send({ error: 'not_found' })
+      messages.forEach((e) => e.content = processMessage(e.content, messages))
+      messages.forEach((e) => e.content += processAttachments(e.attachments!))
+      messages.forEach((e) => e.content = e.content.replace(/^\n?(.*)\n?$/, "$1"))
+      return context.html(MessagePage({ messages, page, maxPage }))
+    }).catch(e => {
+      console.error(e)
+      return context.json({ error: 'not_found' }, 404)
+    })
   })
-})
 
-router.get('/attachments/:attachment_id/:filename?', async (req: express.Request, res: express.Response) => {
-  const doDecompress = String(req.query['decompress']) === 'true'
-  const attachmentId = String(req.params.attachment_id)
-  try {
-    const paramFilename = filterIllegalCharsForFile(String(req.params.filename))
-    let attachment = await getAttachmentMetadata(attachmentId)
-    if (!attachment) {
-      attachment = await queryAttachment(attachmentId, true)
-      if (attachment) {
-        await putAttachmentMetadata(attachmentId, attachment)
-      }
-    }
-    if (!attachment) {
-      return res.status(404).send({ error: 'not_found' })
-    }
-    if (!(filterIllegalCharsForFile(attachment.filename) === paramFilename || (typeof req.params.filename === 'undefined' && filterIllegalCharsForFile(attachment.filename).length === 0))) {
-      // attachment does not exist or filename does not match
-      return res.status(404).send({ error: 'not_found' })
-    }
-
-    const writeBody = async (body: Buffer, actuallyDecompressData: boolean = true) => {
-      // decompress data if necessary
-      let newBody = body
-      let newFilename = attachment!.filename
-      if (doDecompress) {
-        if (newFilename.endsWith('.bz2')) {
-          if (actuallyDecompressData) {
-            newBody = await unBzip2(newBody)
-          }
-          newFilename = newFilename.substring(0, newFilename.length - 4)
-        }
-        if (newFilename.endsWith('.gz')) {
-          if (actuallyDecompressData) {
-            newBody = await gunzip(newBody)
-          }
-          newFilename = newFilename.substring(0, newFilename.length - 3)
-        }
-        if (actuallyDecompressData) {
-          putAttachmentData(attachment!.attachment_id + '.__decompressed__', newBody)
-            .then(() => debug(`Cached decompressed attachment data for ${attachment!.attachment_id}`))
+  app.get('/attachments/:attachment_id/:filename?', async context => {
+    const doDecompress = context.req.query('decompress') === 'true'
+    const { attachment_id: attachmentId, filename } = context.req.param()
+    try {
+      const paramFilename = filterIllegalCharsForFile(filename ?? '')
+      let attachment = await getAttachmentMetadata(attachmentId)
+      if (!attachment) {
+        attachment = await queryAttachment(attachmentId, true)
+        if (attachment) {
+          await putAttachmentMetadata(attachmentId, attachment)
         }
       }
+      if (!attachment) {
+        return context.json({ error: 'not_found' }, 404)
+      }
+      if (filterIllegalCharsForFile(attachment.filename) !== paramFilename) {
+        // attachment does not exist or filename does not match
+        return context.json({ error: 'not_found' }, 404)
+      }
 
-      // actually write the response
-      res.writeHead(200, {
-        'Content-Type': getContentTypeFromExtension(newFilename),
-        'Content-disposition': `filename=${newFilename}`,
-        'Content-Length': newBody.length,
-      })
-      res.end(newBody)
-    }
+      const writeBody = async (body: Buffer, actuallyDecompressData: boolean = true) => {
+        // decompress data if necessary
+        let newBody = body
+        let newFilename = attachment!.filename
+        if (doDecompress) {
+          if (newFilename.endsWith('.bz2')) {
+            if (actuallyDecompressData) {
+              newBody = unBzip2(newBody)
+            }
+            newFilename = newFilename.substring(0, newFilename.length - 4)
+          }
+          if (newFilename.endsWith('.gz')) {
+            if (actuallyDecompressData) {
+              newBody = await gunzip(newBody)
+            }
+            newFilename = newFilename.substring(0, newFilename.length - 3)
+          }
+          if (actuallyDecompressData) {
+            await putAttachmentData(attachment!.attachment_id + '.__decompressed__', newBody)
+              .then(() => debug(`Cached decompressed attachment data for ${attachment!.attachment_id}`))
+          }
+        }
 
-    const decompressedCached = await getAttachmentData(attachmentId + '.__decompressed__')
-    if (decompressedCached) {
-      // cached decompressed data
-      return writeBody(decompressedCached, false)
-    }
+        // actually write the response
+        const disposition = `inline; filename="${filterIllegalCharsForFile(newFilename)}"; filename*=UTF-8''${encodeURIComponent(newFilename).replace(/['()*]/g, char => '%' + char.charCodeAt(0).toString(16))}`
+        return new Response(new Uint8Array(newBody), {
+          headers: {
+            'Content-Disposition': disposition,
+            'Content-Type': getContentTypeFromExtension(newFilename),
+            'Content-Length': String(newBody.length),
+          },
+        })
+      }
 
-    // try to get cached data
-    const cached = await getAttachmentData(attachment.attachment_id)
-    if (cached) {
-      // cached
-      return writeBody(cached)
+      const decompressedCached = doDecompress ? await getAttachmentData(attachmentId + '.__decompressed__') : null
+      if (decompressedCached) {
+        // cached decompressed data
+        return await writeBody(decompressedCached, false)
+      }
+
+      // try to get cached data
+      const cached = await getAttachmentData(attachment.attachment_id)
+      if (cached) {
+        // cached
+        return await writeBody(cached)
+      }
+      // not cached
+      const data = /^https?:\/\//i.test(attachment.url)
+        ? await fetch(attachment.url).then(async response => response.ok ? Buffer.from(await response.arrayBuffer()) : null)
+        : await fetchAttachmentData(attachmentId)
+      if (data) {
+        // cached
+        await putAttachmentData(attachment.attachment_id, data).then(() => debug(`Cached attachment data for ${attachment!.attachment_id}`))
+        return await writeBody(data)
+      } else {
+        // attachment disappeared for some reason
+        return context.json({ error: 'not_found' }, 404)
+      }
+    } catch (e) {
+      console.error(e)
+      return context.json({ error: 'unknown' }, 500)
     }
-    // not cached
-    const data = await fetch(attachment.url).then(res => res.blob()).then(blob => blob.arrayBuffer()).then(buffer => Buffer.from(buffer))
-    if (data) {
-      // cached
-      putAttachmentData(attachment.attachment_id, data).then(() => debug(`Cached attachment data for ${attachment!.attachment_id}`))
-      await writeBody(data)
-    } else {
-      // attachment disappeared for some reason
-      res.status(404).send({ error: 'not_found' })
-    }
-  } catch (e) {
-    console.error(e.stack || e)
-    res.status(500).send({ error: 'unknown' })
-  }
-})
+  })
+}

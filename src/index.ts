@@ -1,81 +1,30 @@
-import app from './app'
-const debug = require('debug')('discord-message-viewer:server')
-const http = require('http')
+import { createAdaptorServer } from '@hono/node-server'
+import { createApp } from './app'
+import { query } from './sql'
 
-/**
- * Normalize a port into a number, string, or false.
- */
-const normalizePort = (val: string): false | number | string => {
-  const port = parseInt(val, 10)
+async function main() {
+  await query('SELECT 1')
+  const address = process.env.PORT || '3000'
+  const app = createApp()
+  const server = createAdaptorServer({ fetch: app.fetch, overrideGlobalObjects: false })
 
-  if (isNaN(port)) {
-    // named pipe
-    return val;
-  }
+  server.on('error', error => {
+    console.error(error)
+    process.exit(1)
+  })
+  server.on('listening', () => {
+    const bound = server.address()
+    console.info(`Listening on ${typeof bound === 'string' ? bound : bound?.port}`)
+  })
 
-  if (port >= 0) {
-    // port number
-    return port;
-  }
-
-  return false;
-}
-
-/**
- * Get port from environment and store in Express.
- */
-const port = normalizePort(process.env.PORT || '3000')
-app.set('port', port);
-
-/**
- * Create HTTP server.
- */
-const server = http.createServer(app)
-
-/**
- * Listen on provided port, on all network interfaces.
- */
-
-server.listen(port);
-server.on('error', onError);
-server.on('listening', onListening);
-
-/**
- * Event listener for HTTP server "error" event.
- */
-
-function onError(error: any) {
-  if (error.syscall !== 'listen') {
-    throw error;
-  }
-
-  const bind = typeof port === 'string'
-      ? 'Pipe ' + port
-      : 'Port ' + port
-
-  // handle specific listen errors with friendly messages
-  switch (error.code) {
-    case 'EACCES':
-      console.error(bind + ' requires elevated privileges');
-      process.exit(1);
-      break;
-    case 'EADDRINUSE':
-      console.error(bind + ' is already in use');
-      process.exit(1);
-      break;
-    default:
-      throw error;
+  if (/^\d+$/.test(address)) {
+    server.listen(Number(address), '0.0.0.0')
+  } else {
+    server.listen(address)
   }
 }
 
-/**
- * Event listener for HTTP server "listening" event.
- */
-
-function onListening() {
-  const addr = server.address()
-  const bind = typeof addr === 'string'
-      ? 'pipe ' + addr
-      : 'port ' + addr.port
-  debug('Listening on ' + bind);
-}
+main().catch(error => {
+  console.error(error)
+  process.exit(1)
+})

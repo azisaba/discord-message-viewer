@@ -1,7 +1,6 @@
-import { NextFunction as ENextFunction } from 'express'
+export {}
 
 declare global {
-  type NextFunction = ENextFunction
 
   type QueryResult = {
     results: any

@@ -1,7 +1,10 @@
 {
   "compilerOptions": {
-    "lib": ["ES2021"],
-    "module": "CommonJS",
+    "lib": ["ES2021", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx",
+    "module": "Node16",
     "esModuleInterop": true,
     "noImplicitAny": true,
     "noImplicitThis": true,
@@ -10,9 +13,10 @@
     "strictFunctionTypes": true,
     "strictNullChecks": true,
     "sourceMap": true,
-    "moduleResolution": "node",
+    "moduleResolution": "Node16",
     "resolveJsonModule": true,
     "target": "ES2021",
+    "rootDir": "src",
     "outDir": "dist/"
   },
   "include": [
